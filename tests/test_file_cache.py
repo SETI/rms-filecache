@@ -3225,6 +3225,13 @@ def test_http_host_case_keeps_path_userinfo_and_port():
     assert FileCache._split_url('https://User:PassWord@Example.COM:8080/Dir/File.TXT') == (
         'https', 'User:PassWord@example.com:8080', 'Dir/File.TXT')
     assert FileCache._split_url('http://Example.COM') == ('http', 'example.com', '')
+    # A query or fragment with no path before it keeps its case
+    assert FileCache._split_url('https://Example.COM?Token=AbC') == (
+        'https', 'example.com?Token=AbC', '')
+    assert FileCache._split_url('https://Example.COM#Part') == (
+        'https', 'example.com#Part', '')
+    assert FileCache._split_url('https://User@Example.COM:8080?Q=A#F') == (
+        'https', 'User@example.com:8080?Q=A#F', '')
 
 
 def test_http_host_case_translators_see_the_normalized_host():

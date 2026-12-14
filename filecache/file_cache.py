@@ -454,8 +454,8 @@ class FileCache:
 
         Host names are case-insensitive (RFC 3986 section 3.2.2), so the same server
         spelled with different case must share one source and one cache directory.
-        Any user information before ``@`` is case-sensitive and is left alone, as is
-        the port.
+        Any user information before ``@`` is case-sensitive and is left alone, as are
+        the port and any query or fragment that follows the authority directly.
 
         Parameters:
             remote: The authority part of the URL, ``[userinfo@]host[:port]``.
@@ -463,8 +463,16 @@ class FileCache:
         Returns:
             The authority with its host lowercased.
         """
-        userinfo, at, hostport = remote.rpartition('@')
-        return f'{userinfo}{at}{hostport.lower()}'
+        # With no path, a query or fragment follows the authority directly
+        # (https://Example.COM?Token=AbC), and its case matters
+        end = len(remote)
+        for delimiter in ('?', '#'):
+            idx = remote.find(delimiter)
+            if idx != -1:
+                end = min(end, idx)
+        authority, rest = remote[:end], remote[end:]
+        userinfo, at, hostport = authority.rpartition('@')
+        return f'{userinfo}{at}{hostport.lower()}{rest}'
 
     @staticmethod
     def _split_url(url: str) -> tuple[str, str, str]:
