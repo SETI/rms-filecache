@@ -449,6 +449,24 @@ class FileCache:
             logger.error(msg)  # type: ignore
 
     @staticmethod
+    def _normalize_http_remote(remote: str) -> str:
+        """Lowercase the host name of an HTTP(S) authority.
+
+        Host names are case-insensitive (RFC 3986 section 3.2.2), so the same server
+        spelled with different case must share one source and one cache directory.
+        Any user information before ``@`` is case-sensitive and is left alone, as is
+        the port.
+
+        Parameters:
+            remote: The authority part of the URL, ``[userinfo@]host[:port]``.
+
+        Returns:
+            The authority with its host lowercased.
+        """
+        userinfo, at, hostport = remote.rpartition('@')
+        return f'{userinfo}{at}{hostport.lower()}'
+
+    @staticmethod
     def _split_url(url: str) -> tuple[str, str, str]:
         url = url.replace('\\', '/')
         parts = url.split('://')
@@ -469,6 +487,8 @@ class FileCache:
             while '//' in sub_path:  # Clean up badly appended paths
                 sub_path = sub_path.replace('//', '/')
             scheme = parts[0].lower()
+            if scheme in ('http', 'https'):
+                remote = FileCache._normalize_http_remote(remote)
             if scheme == 'file':
                 # All file accesses are absolute
                 if platform.system() == 'Windows':  # pragma: no cover

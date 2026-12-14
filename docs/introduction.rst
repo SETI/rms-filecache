@@ -233,6 +233,11 @@ a URL, or it falls through to the default (which does nothing). This allows the 
 to write code for one particular data source, and then use the same code for other data
 sources with different layouts.
 
+Both kinds of translator are given the scheme in lowercase and, for ``http`` and ``https``
+URLs, the remote with its host name in lowercase, since host names are not case-sensitive
+(``https://Data.COM/a.txt`` and ``https://data.com/a.txt`` are the same file, with the same
+copy in the cache). Bucket names and paths are passed exactly as written.
+
 See :ref:`example_url_to_url` for a usage example.
 
 URL to Path Translation
