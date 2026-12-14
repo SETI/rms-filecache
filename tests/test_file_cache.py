@@ -3202,3 +3202,29 @@ def test_filecache_repr_str():
         assert 'anonymous=True' in r
         assert 'lock_timeout=30' in r
         assert 'nthreads=4' in r
+
+
+@pytest.mark.parametrize('uri', ('file:///data/x', 'FILE:///data/x',
+                                 'file://localhost/data/x', 'file:/data/x'))
+def test_split_url_file_uri_forms(uri):
+    # RFC 8089: all of these name the local path /data/x
+    assert FileCache._split_url(uri) == ('file', '', str(Path('/data/x')))
+
+
+def test_split_url_file_uri_percent_escapes():
+    assert FileCache._split_url(Path('/tmp/a b').as_uri()) == (
+        'file', '', str(Path('/tmp/a b')))
+
+
+@pytest.mark.parametrize('uri', ('file://host/share/x', 'file://', 'file:///C:/x'
+                                 if platform.system() != 'Windows' else 'file://'))
+def test_split_url_file_uri_rejected(uri):
+    # Another host's files aren't supported, and a URI must name an absolute local path
+    with pytest.raises(ValueError):
+        FileCache._split_url(uri)
+
+
+def test_get_local_path_file_uri(tmp_path):
+    with FileCache(None) as fc:
+        assert fc.get_local_path(tmp_path.as_uri()) == tmp_path
+        assert fc.get_local_path(FCPath(tmp_path.as_uri())) == tmp_path

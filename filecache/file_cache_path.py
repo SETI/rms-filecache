@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from urllib.parse import quote
 from typing import (cast,
                     Any,
                     Callable,
@@ -264,6 +265,11 @@ class FCPath:
                 continue
             if not isinstance(path, (str, Path, FCPath)):
                 raise TypeError(f'path {path!r} is not a str, Path, or FCPath')
+            if isinstance(path, str) and path[:6].lower() == 'file:/':
+                # A file URI names a local path, and is stored as one, so that it
+                # behaves exactly like that path
+                from .file_cache import FileCache  # Circular import avoidance
+                path = FileCache._file_uri_to_path(path)
             path = str(path)
             if not path:
                 continue
@@ -2062,18 +2068,20 @@ class FCPath:
         if not self.is_absolute():
             raise ValueError("relative path can't be expressed as a file URI")
 
-        if not self.is_local() or self.path.startswith('file://'):
+        if not self.is_local():
             return self._path
 
+        # Characters that can't appear in a URI are percent-encoded, as pathlib does, so
+        # that from_uri() gives back the same path
         drive, root, subpath = FCPath._split_parts(self._path)
         if len(drive) == 2:
             # It's a path on a local drive => 'file:///c:/a/b'
-            return f'file:///{self._path}'
+            return f'file:///{drive}{quote(self._path[len(drive):])}'
         elif drive:
             # It's a path on a network drive => 'file://host/share/a/b'
-            return f'file:{self._path}'
+            return f'file:{quote(self._path)}'
         # It's a posix path => 'file:///etc/hosts'
-        return f'file://{self._path}'
+        return f'file://{quote(self._path)}'
 
 
 def _translate2(pat: str,
