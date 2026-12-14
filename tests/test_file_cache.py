@@ -3202,3 +3202,121 @@ def test_filecache_repr_str():
         assert 'anonymous=True' in r
         assert 'lock_timeout=30' in r
         assert 'nthreads=4' in r
+
+
+def _make_fake_remote_files(storage_dir, bucket, count):
+    """Create `count` files in a fake:// bucket and return their URLs."""
+    bucket_dir = storage_dir / bucket
+    bucket_dir.mkdir(parents=True)
+    for n in range(count):
+        (bucket_dir / f'f{n:04d}.txt').write_text(str(n))
+    return [f'fake://{bucket}/f{n:04d}.txt' for n in range(count)]
+
+
+@pytest.mark.skipif(platform.system() == 'Windows',
+                    reason='Windows has no RLIMIT_NOFILE')
+def test_retrieve_multi_locked_batch_larger_than_open_file_limit(tmp_path):
+    # A cold batch in a shared (locked) cache used to hold one lock file open per file
+    # for the whole batch, so a batch larger than the open-file limit always failed
+    # with EMFILE
+    import resource
+    from filecache import FileCacheSourceFake
+
+    orig_storage = FileCacheSourceFake.get_default_storage_dir()
+    FileCacheSourceFake.set_default_storage_dir(tmp_path / 'remote')
+    urls = _make_fake_remote_files(tmp_path / 'remote', 'many-files', 400)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    try:
+        with FileCache(None, mp_safe=True) as fc:
+            open_now = len(os.listdir('/proc/self/fd' if os.path.isdir('/proc/self/fd')
+                                      else '/dev/fd'))
+            # Room for what is open now and a few download threads, but not for 400
+            # lock files at once
+            resource.setrlimit(resource.RLIMIT_NOFILE, (open_now + 100, hard))
+            try:
+                paths = fc.retrieve(urls, nthreads=4, exception_on_fail=False)
+            finally:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+            assert all(isinstance(p, Path) for p in paths), \
+                [p for p in paths if not isinstance(p, Path)][:3]
+            assert [p.read_text() for p in paths] == [str(n) for n in range(400)]
+            assert fc.download_counter == 400
+            assert not list(fc.cache_dir.rglob(f'{FileCache._LOCK_PREFIX}*'))
+    finally:
+        FileCacheSourceFake.set_default_storage_dir(orig_storage)
+
+
+def test_retrieve_multi_locked_holds_at_most_one_group_of_locks(tmp_path, monkeypatch):
+    from filecache import FileCacheSourceFake
+
+    orig_storage = FileCacheSourceFake.get_default_storage_dir()
+    FileCacheSourceFake.set_default_storage_dir(tmp_path / 'remote')
+    urls = _make_fake_remote_files(tmp_path / 'remote', 'grouped', 50)
+    monkeypatch.setattr(FileCache, '_MAX_LOCK_GROUP_SIZE', 8)
+    held = set()
+    peak = [0]
+    real_acquire = filelock.BaseFileLock.acquire
+    real_release = filelock.BaseFileLock.release
+
+    def acquire(self, *args, **kwargs):
+        ret = real_acquire(self, *args, **kwargs)
+        held.add(self.lock_file)
+        peak[0] = max(peak[0], len(held))
+        return ret
+
+    def release(self, *args, **kwargs):
+        # filelock also calls release when a lock object is garbage collected
+        held.discard(self.lock_file)
+        return real_release(self, *args, **kwargs)
+
+    monkeypatch.setattr(filelock.BaseFileLock, 'acquire', acquire)
+    monkeypatch.setattr(filelock.BaseFileLock, 'release', release)
+    try:
+        with FileCache(None, mp_safe=True) as fc:
+            paths = fc.retrieve(urls, nthreads=2)
+            assert len(paths) == 50
+    finally:
+        FileCacheSourceFake.set_default_storage_dir(orig_storage)
+    # max(8, 2 * nthreads) locks at a time, never the whole batch
+    assert peak[0] == 8
+    assert not held
+
+
+def test_lock_group_size():
+    import resource
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE) \
+        if platform.system() != 'Windows' else (None, None)
+    size = FileCache._lock_group_size(8)
+    assert 1 <= size <= FileCache._MAX_LOCK_GROUP_SIZE
+    if soft not in (None, getattr(resource, 'RLIM_INFINITY', None)):
+        assert size <= max(soft // 4, 1)
+    assert FileCache._lock_group_size(200) >= min(400, soft // 4 if soft else 400)
+
+
+@pytest.mark.skipif(platform.system() == 'Windows',
+                    reason='chmod does not make a directory read-only on Windows')
+def test_retrieve_multi_locked_lock_failure_is_a_per_file_result(tmp_path):
+    # With exception_on_fail=False, a lock that can't be created is that file's result,
+    # like a failed download, rather than an exception that ends the whole call
+    from filecache import FileCacheSourceFake
+
+    orig_storage = FileCacheSourceFake.get_default_storage_dir()
+    FileCacheSourceFake.set_default_storage_dir(tmp_path / 'remote')
+    (tmp_path / 'remote' / 'bucket' / 'ro').mkdir(parents=True)
+    (tmp_path / 'remote' / 'bucket' / 'ro' / 'a.txt').write_text('a')
+    (tmp_path / 'remote' / 'bucket' / 'b.txt').write_text('b')
+    urls = ['fake://bucket/ro/a.txt', 'fake://bucket/b.txt']
+    try:
+        with FileCache(None, mp_safe=True) as fc:
+            local_paths = fc.get_local_path(urls)
+            lock_dir = local_paths[0].parent
+            lock_dir.chmod(0o555)
+            try:
+                rets = fc.retrieve(urls, exception_on_fail=False)
+            finally:
+                lock_dir.chmod(0o755)
+            assert isinstance(rets[0], PermissionError)
+            assert rets[1] == local_paths[1]
+            assert rets[1].read_text() == 'b'
+    finally:
+        FileCacheSourceFake.set_default_storage_dir(orig_storage)
