@@ -455,7 +455,8 @@ class FileCache:
         Host names are case-insensitive (RFC 3986 section 3.2.2), so the same server
         spelled with different case must share one source and one cache directory.
         Any user information before ``@`` is case-sensitive and is left alone, as are
-        the port and any query or fragment that follows the authority directly.
+        the port, the zone ID of an IPv6 literal, and any query or fragment that
+        follows the authority directly.
 
         Parameters:
             remote: The authority part of the URL, ``[userinfo@]host[:port]``.
@@ -472,6 +473,11 @@ class FileCache:
                 end = min(end, idx)
         authority, rest = remote[:end], remote[end:]
         userinfo, at, hostport = authority.rpartition('@')
+        if hostport.startswith('['):
+            # An IPv6 literal may end in a zone ID, [fe80::1%25EthA], which names a
+            # network interface; interface names are case-sensitive
+            address, pct, zone_port = hostport.partition('%')
+            return f'{userinfo}{at}{address.lower()}{pct}{zone_port}{rest}'
         return f'{userinfo}{at}{hostport.lower()}{rest}'
 
     @staticmethod

@@ -3232,6 +3232,11 @@ def test_http_host_case_keeps_path_userinfo_and_port():
         'https', 'example.com#Part', '')
     assert FileCache._split_url('https://User@Example.COM:8080?Q=A#F') == (
         'https', 'User@example.com:8080?Q=A#F', '')
+    # An IPv6 literal's hex digits are lowercased, but not its zone ID, which names a
+    # case-sensitive network interface
+    assert FileCache._split_url('http://[FE80::ABCD%25EthA]:8080/x') == (
+        'http', '[fe80::abcd%25EthA]:8080', 'x')
+    assert FileCache._split_url('http://[2001:DB8::1]/x') == ('http', '[2001:db8::1]', 'x')
 
 
 def test_http_host_case_translators_see_the_normalized_host():
