@@ -265,7 +265,7 @@ class FCPath:
                 continue
             if not isinstance(path, (str, Path, FCPath)):
                 raise TypeError(f'path {path!r} is not a str, Path, or FCPath')
-            if isinstance(path, str) and path[:6].lower() == 'file:/':
+            if isinstance(path, str) and _is_local_file_uri(path):
                 # A file URI names a local path, and is stored as one, so that it
                 # behaves exactly like that path
                 from .file_cache import FileCache  # Circular import avoidance
@@ -2082,6 +2082,22 @@ class FCPath:
             return f'file:{quote(self._path)}'
         # It's a posix path => 'file:///etc/hosts'
         return f'file://{quote(self._path)}'
+
+
+def _is_local_file_uri(path: str) -> bool:
+    """Whether a string is a file URI naming a file on this machine.
+
+    That is ``file:/path``, ``file:///path`` or ``file://localhost/path``, with the
+    scheme in any case. A file URI that names another host is not, and is kept as a
+    URI, which :class:`FileCache` refuses.
+    """
+    if path[:6].lower() != 'file:/':
+        return False
+    rest = path[5:].replace('\\', '/')
+    if not rest.startswith('//'):
+        return True
+    authority = rest[2:].split('/', 1)[0]
+    return authority.lower() in ('', 'localhost')
 
 
 def _translate2(pat: str,

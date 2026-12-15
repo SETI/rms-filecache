@@ -16,8 +16,8 @@ all mean the local path ``/data/x``, and an :class:`FCPath` made from any of the
 same as ``FCPath('/data/x')``. Percent-escapes are decoded (``file:///a%20b`` is ``/a b``),
 and :meth:`FCPath.as_uri` encodes them the same way ``pathlib`` does. On Windows,
 ``file:///C:/data/x`` is ``C:/data/x``. A URI that names another host,
-``file://host/share/x``, is the UNC path ``//host/share/x``; :class:`FileCache` does not
-support files on other hosts and raises ``ValueError`` for it.
+``file://host/share/x``, is not a local path; :class:`FileCache` does not support files
+on other hosts and raises ``ValueError`` for it.
 
 
 Creating a FileCache Instance

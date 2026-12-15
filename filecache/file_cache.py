@@ -486,11 +486,15 @@ class FileCache:
             path = rest
         if not path.startswith('/'):
             raise ValueError(f'File URI {uri!r} does not name an absolute path')
-        path = unquote(path)
+        # A drive letter is recognized before percent-escapes are decoded: /C:/dir and
+        # the legacy /C|/dir name a Windows drive, but /C%3A/dir is the POSIX path
+        # /C:/dir, whose colon was encoded because it is part of a name
+        drive = ''
         if len(path) >= 3 and path[1].isalpha() and path[2] in (':', '|') and (
                 len(path) == 3 or path[3] == '/'):
-            # /C:/dir or the legacy /C|/dir
-            path = f'{path[1]}:{path[3:]}'
+            drive = f'{path[1]}:'
+            path = path[3:]
+        path = drive + unquote(path)
         while '//' in path:  # Clean up badly appended paths
             path = path.replace('//', '/')
         return path

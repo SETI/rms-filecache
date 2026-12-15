@@ -3204,24 +3204,33 @@ def test_filecache_repr_str():
         assert 'nthreads=4' in r
 
 
-@pytest.mark.parametrize('uri', ('file:///data/x', 'FILE:///data/x',
-                                 'file://localhost/data/x', 'file:/data/x'))
-def test_split_url_file_uri_forms(uri):
-    # RFC 8089: all of these name the local path /data/x
-    assert FileCache._split_url(uri) == ('file', '', str(Path('/data/x')))
+@pytest.mark.parametrize('form', ('file:///', 'FILE:///', 'file://localhost/',
+                                  'file://LocalHost/', 'file:/'))
+def test_split_url_file_uri_forms(tmp_path, form):
+    # RFC 8089: all of these name the same local path. Built from a native absolute
+    # path, which on Windows starts with its drive.
+    native = tmp_path.as_posix().lstrip('/')
+    assert FileCache._split_url(f'{form}{native}') == ('file', '', str(tmp_path))
 
 
-def test_split_url_file_uri_percent_escapes():
-    assert FileCache._split_url(Path('/tmp/a b').as_uri()) == (
-        'file', '', str(Path('/tmp/a b')))
+def test_split_url_file_uri_percent_escapes(tmp_path):
+    path = tmp_path / 'a b'
+    assert FileCache._split_url(path.as_uri()) == ('file', '', str(path))
 
 
-@pytest.mark.parametrize('uri', ('file://host/share/x', 'file://', 'file:///C:/x'
-                                 if platform.system() != 'Windows' else 'file://'))
+@pytest.mark.parametrize('uri', ('file://host/share/x', 'file://'))
 def test_split_url_file_uri_rejected(uri):
-    # Another host's files aren't supported, and a URI must name an absolute local path
+    # Another host's files aren't supported, and a URI must name an absolute path
     with pytest.raises(ValueError):
         FileCache._split_url(uri)
+
+
+@pytest.mark.skipif(platform.system() == 'Windows',
+                    reason='a drive letter is an absolute path on Windows')
+def test_split_url_file_uri_drive_on_posix():
+    # A Windows drive path is not absolute on POSIX
+    with pytest.raises(ValueError):
+        FileCache._split_url('file:///C:/x')
 
 
 def test_get_local_path_file_uri(tmp_path):
