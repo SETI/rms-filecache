@@ -1481,23 +1481,85 @@ def test_retrieve_multi_locked_restamps_a_file_another_process_downloaded(
     urls = _make_fake_remote_files(fake_storage, 'peer', 2, mtime=1_000_000)
     with FileCache(None, mp_safe=True, time_sensitive=True) as fc:
         local_paths = fc.get_local_path(urls)
-        peer_lock = filelock.FileLock(fc._lock_path(local_paths[0]), timeout=0)
-        peer_lock.acquire()
+        lock_path = fc._lock_path(local_paths[0])
+        locked = threading.Event()
 
         def peer_download():
+            # A filelock lock belongs to the thread that took it, so this thread both
+            # takes and releases it
+            peer_lock = filelock.FileLock(lock_path, timeout=0)
+            peer_lock.acquire()
+            locked.set()
             time.sleep(0.5)
             local_paths[0].write_text('0')
             os.utime(local_paths[0], (5, 5))
             peer_lock.release()
-            fc._lock_path(local_paths[0]).unlink(missing_ok=True)
+            lock_path.unlink(missing_ok=True)
 
         peer = threading.Thread(target=peer_download)
         peer.start()
         try:
+            assert locked.wait(10)
             paths = fc.retrieve(urls)
         finally:
             peer.join()
         assert [p.stat().st_mtime for p in paths] == [1_000_000] * 2
+
+
+def test_retrieve_multi_locked_continues_after_a_file_cannot_be_stamped(
+        fake_storage, monkeypatch):
+    # A file removed between its download and its stamp fails alone; the groups
+    # after it are still downloaded
+    urls = _make_fake_remote_files(fake_storage, 'vanish', 3, mtime=1_000_000)
+    monkeypatch.setattr(FileCache, '_lock_group_size', classmethod(lambda cls, n: 1))
+    real_stamp = FileCache._stamp_download
+
+    def stamp(self, ret, source_time):
+        if isinstance(ret, Path) and ret.name == 'f0000.txt':
+            raise FileNotFoundError(f'{ret} was removed')
+        return real_stamp(self, ret, source_time)
+
+    monkeypatch.setattr(FileCache, '_stamp_download', stamp)
+    with FileCache(None, mp_safe=True, time_sensitive=True) as fc:
+        rets = fc.retrieve(urls, exception_on_fail=False)
+        assert isinstance(rets[0], FileNotFoundError)
+        assert [p.read_text() for p in rets[1:]] == ['1', '2']
+    # With exception_on_fail, the failure is raised once the batch is done
+    with FileCache(None, mp_safe=True, time_sensitive=True) as fc:
+        with pytest.raises(FileNotFoundError, match='do not exist'):
+            fc.retrieve(urls)
+        assert fc.get_local_path(urls[2]).read_text() == '2'
+
+
+@pytest.mark.parametrize('exception_on_fail', [False, True])
+def test_retrieve_multi_locked_lock_recheck_that_cannot_open(
+        fake_storage, monkeypatch, exception_on_fail):
+    # A file locked elsewhere whose lock file can't be opened on the re-check is a
+    # failure of that file, as in the first lock pass
+    urls = _make_fake_remote_files(fake_storage, 'recheck', 2)
+    real_acquire = filelock.BaseFileLock.acquire
+    calls = []
+
+    def acquire(self, *args, **kwargs):
+        if self.lock_file.endswith('f0000.txt'):
+            calls.append(self.lock_file)
+            if len(calls) == 1:
+                raise filelock.Timeout(self.lock_file)
+            raise PermissionError(f'Permission denied: {self.lock_file!r}')
+        return real_acquire(self, *args, **kwargs)
+
+    monkeypatch.setattr(filelock.BaseFileLock, 'acquire', acquire)
+    with FileCache(None, mp_safe=True) as fc:
+        local_paths = fc.get_local_path(urls)
+        fc._lock_path(local_paths[0]).write_text('')   # held, as far as the first pass knows
+        if exception_on_fail:
+            with pytest.raises(PermissionError):
+                fc.retrieve(urls)
+        else:
+            rets = fc.retrieve(urls, exception_on_fail=False)
+            assert isinstance(rets[0], PermissionError)
+            assert rets[1].read_text() == '1'
+        fc._lock_path(local_paths[0]).unlink()
 
 
 def test_retrieve_multi_locked_survives_a_failed_modification_time(

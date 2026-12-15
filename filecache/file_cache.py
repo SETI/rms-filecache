@@ -1635,14 +1635,48 @@ class FileCache:
             # Record the results, setting each downloaded file's modification time
             # while its lock is still held, so that it can't land on a newer copy
             # another process downloads once the lock is released
-            for source_ret, source_idx, source_time in zip(rets, source_idxes,
-                                                           source_times):
+            for source_ret, source_idx, source_time, sub_path in zip(
+                    rets, source_idxes, source_times, source_sub_paths):
                 func_ret[source_idx] = source_ret
-                if self._stamp_download(source_ret, source_time):
+                if self._stamp_or_record(source_ret, source_time, source_idx,
+                                         f'{source_pfx}{sub_path}', func_ret,
+                                         files_not_exist):
                     stamped.add(source_idx)
         finally:
             # Release all the locks, even if something above raised
             self._release_locks(lock_list)
+
+    def _stamp_or_record(self,
+                         ret: Path | BaseException,
+                         source_time: float | None,
+                         idx: int,
+                         url: str,
+                         func_ret: list[Path | BaseException | None],
+                         files_not_exist: list[str]) -> bool:
+        """Stamp a download, or record the failure to as that file's result.
+
+        A file can vanish between its download and its stamp, for example if another
+        caller unlinks it. That is a failure of this one file, so it becomes the file's
+        result and the rest of the batch carries on.
+
+        Parameters:
+            ret: The download's result: the local path, or the exception it raised.
+            source_time: The source file's modification time, or None if not known.
+            idx: The file's index in `func_ret`.
+            url: The file's URL, for `files_not_exist`.
+            func_ret: The results of the whole retrieval, updated in place.
+            files_not_exist: URLs that could not be retrieved, appended to.
+
+        Returns:
+            True if the modification time was set.
+        """
+        try:
+            return self._stamp_download(ret, source_time)
+        except OSError as e:
+            self._log_debug(f'    Failed to set modification time of {url}: {e!r}')
+            func_ret[idx] = e
+            files_not_exist.append(url)
+            return False
 
     def _stamp_download(self,
                         ret: Path | BaseException,
@@ -1849,6 +1883,15 @@ class FileCache:
                     # Lock is actively held -- another process is still downloading.
                     new_wait_to_appear.append(
                         (idx, url, local_path, lock_path, source, sub_path))
+                except OSError as e:
+                    # The lock file could not be opened, as in the first lock pass
+                    self._log_debug(f'  Failed to re-check lock for {url}: {e!r}')
+                    if exception_on_fail:
+                        self._release_locks([(item[3], item[4])
+                                             for item in stale_lock_items])
+                        raise
+                    func_ret[idx] = e
+                    files_not_exist.append(url)
 
             # Download all files whose stale locks we have just acquired, grouped by
             # source so that retrieve_multi can fetch them in parallel.
@@ -1884,7 +1927,8 @@ class FileCache:
                             self._download_counter += 1
                             self._log_debug(
                                 f'  Re-downloaded after stale lock recovery: {url}')
-                            if self._stamp_download(ret, source_times[idx]):
+                            if self._stamp_or_record(ret, source_times[idx], idx, url,
+                                                     func_ret, files_not_exist):
                                 stamped.add(idx)
                 finally:
                     self._release_locks(list(zip(s_lock_paths, s_locks)))
