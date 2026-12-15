@@ -449,6 +449,38 @@ class FileCache:
             logger.error(msg)  # type: ignore
 
     @staticmethod
+    def _normalize_http_remote(remote: str) -> str:
+        """Lowercase the host name of an HTTP(S) authority.
+
+        Host names are case-insensitive (RFC 3986 section 3.2.2), so the same server
+        spelled with different case must share one source and one cache directory.
+        Any user information before ``@`` is case-sensitive and is left alone, as are
+        the port, the zone ID of an IPv6 literal, and any query or fragment that
+        follows the authority directly.
+
+        Parameters:
+            remote: The authority part of the URL, ``[userinfo@]host[:port]``.
+
+        Returns:
+            The authority with its host lowercased.
+        """
+        # With no path, a query or fragment follows the authority directly
+        # (https://Example.COM?Token=AbC), and its case matters
+        end = len(remote)
+        for delimiter in ('?', '#'):
+            idx = remote.find(delimiter)
+            if idx != -1:
+                end = min(end, idx)
+        authority, rest = remote[:end], remote[end:]
+        userinfo, at, hostport = authority.rpartition('@')
+        if hostport.startswith('['):
+            # An IPv6 literal may end in a zone ID, [fe80::1%25EthA], which names a
+            # network interface; interface names are case-sensitive
+            address, pct, zone_port = hostport.partition('%')
+            return f'{userinfo}{at}{address.lower()}{pct}{zone_port}{rest}'
+        return f'{userinfo}{at}{hostport.lower()}{rest}'
+
+    @staticmethod
     def _split_url(url: str) -> tuple[str, str, str]:
         url = url.replace('\\', '/')
         if url[:6].lower() == 'file:/':
@@ -483,6 +515,9 @@ class FileCache:
             # file URIs were handled above
             if scheme not in _SCHEME_CLASSES:
                 raise ValueError(f'Unknown scheme {scheme} in {url}')
+
+            if scheme in ('http', 'https'):
+                remote = FileCache._normalize_http_remote(remote)
             return scheme, remote, sub_path
         raise ValueError(f'URL {url} has more than one instance of ://')
 
