@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 from types import TracebackType
-from urllib.parse import unquote
+from urllib.parse import unquote_to_bytes
 from typing import (cast,
                     Any,
                     IO,
@@ -487,6 +487,22 @@ class FileCache:
         raise ValueError(f'URL {url} has more than one instance of ://')
 
     @staticmethod
+    def _unquote_path(path: str) -> str:
+        """Decode the percent-escapes in the path of a file URI to a native path.
+
+        The escapes stand for the bytes of the file name, so they are decoded as the
+        file system decodes names: a name that is not valid UTF-8, such as ``%FF``, keeps
+        its bytes instead of becoming a replacement character.
+
+        Parameters:
+            path: The path part of the URI.
+
+        Returns:
+            The decoded path.
+        """
+        return os.fsdecode(unquote_to_bytes(path))
+
+    @staticmethod
     def _file_uri_to_path(uri: str) -> str:
         """Convert a ``file:`` URI to the local path it names, following RFC 8089.
 
@@ -518,7 +534,7 @@ class FileCache:
                 if not path.strip('/'):
                     raise ValueError(
                         f'File URI {uri!r} does not name a share on {authority!r}')
-                return f'//{authority}{unquote(path)}'
+                return f'//{authority}{FileCache._unquote_path(path)}'
         else:
             path = rest
         if not path.startswith('/'):
@@ -531,7 +547,7 @@ class FileCache:
                 len(path) == 3 or path[3] == '/'):
             drive = f'{path[1]}:'
             path = path[3:]
-        path = drive + unquote(path)
+        path = drive + FileCache._unquote_path(path)
         while '//' in path:  # Clean up badly appended paths
             path = path.replace('//', '/')
         return path

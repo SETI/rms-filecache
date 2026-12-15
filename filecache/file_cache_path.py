@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from urllib.parse import quote
+from urllib.parse import quote_from_bytes
 from typing import (cast,
                     Any,
                     Callable,
@@ -270,6 +270,11 @@ class FCPath:
                 # behaves exactly like that path
                 from .file_cache import FileCache  # Circular import avoidance
                 path = FileCache._file_uri_to_path(path)
+            elif isinstance(path, str) and path[:6].lower() == 'file:/':
+                # A file URI naming another host stays a URI, with its scheme in the
+                # lowercase that is recognized, so that its authority is not mistaken
+                # for part of a local path
+                path = 'file' + path[4:]
             path = str(path)
             if not path:
                 continue
@@ -2076,12 +2081,21 @@ class FCPath:
         drive, root, subpath = FCPath._split_parts(self._path)
         if len(drive) == 2:
             # It's a path on a local drive => 'file:///c:/a/b'
-            return f'file:///{drive}{quote(self._path[len(drive):])}'
+            return f'file:///{drive}{_quote_path(self._path[len(drive):])}'
         elif drive:
             # It's a path on a network drive => 'file://host/share/a/b'
-            return f'file:{quote(self._path)}'
+            return f'file:{_quote_path(self._path)}'
         # It's a posix path => 'file:///etc/hosts'
-        return f'file://{quote(self._path)}'
+        return f'file://{_quote_path(self._path)}'
+
+
+def _quote_path(path: str) -> str:
+    """Percent-encode a native path for a file URI, as pathlib does.
+
+    The path is encoded as the file system encodes names, so a name that is not valid
+    UTF-8 is written with the bytes it has, such as ``%FF``, rather than raising.
+    """
+    return quote_from_bytes(os.fsencode(path))
 
 
 def _is_local_file_uri(path: str) -> bool:

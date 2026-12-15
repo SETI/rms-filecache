@@ -1407,6 +1407,29 @@ def test_file_uri_naming_another_host_is_kept_as_a_uri():
             fc.get_local_path(p, create_parents=False)
 
 
+@pytest.mark.parametrize('uri', ('FILE://host/share/x', 'File://HOST/share/x'))
+def test_file_uri_naming_another_host_in_any_case(uri):
+    # Uppercase schemes keep their authority too, so FileCache still refuses them
+    p = FCPath(uri)
+    assert p.as_posix() == 'file:' + uri[5:]
+    assert not p.is_local()
+    with FileCache(None) as fc:
+        with pytest.raises(ValueError, match='another host'):
+            fc.get_local_path(p, create_parents=False)
+
+
+@pytest.mark.skipif(platform.system() == 'Windows',
+                    reason='Windows file names are Unicode, not bytes')
+def test_file_uri_with_a_name_that_is_not_utf8():
+    # A POSIX name is bytes; one that isn't valid UTF-8 round-trips as pathlib writes it
+    name = os.fsdecode(b'/tmp/a\xff')
+    uri = FCPath(name).as_uri()
+    assert uri == Path(name).as_uri()
+    assert uri == 'file:///tmp/a%FF'
+    assert FCPath(uri).as_posix() == name
+    assert FileCache._split_url(uri) == ('file', '', name)
+
+
 @pytest.mark.parametrize('uri', ('file://', 'file:'))
 def test_file_uri_without_a_path_is_not_a_local_path(uri):
     with pytest.raises(ValueError):
