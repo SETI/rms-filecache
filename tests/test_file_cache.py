@@ -3185,25 +3185,6 @@ def test_modification_time_caching_multi(time_sensitive, cache_metadata, mp_safe
             assert lp[2].stat().st_mtime == mtime_lp_orig[2]
 
 
-def test_filecache_repr_str():
-    with FileCache(cache_name=None) as fc:
-        r = repr(fc)
-        assert r.startswith('FileCache(None,')
-        assert 'anonymous=False' in r
-        assert 'lock_timeout=60' in r
-        assert 'nthreads=8' in r
-        assert str(fc) == str(fc.cache_dir)
-
-    # Named cache with non-default options
-    with FileCache('repr-test', anonymous=True, lock_timeout=30, nthreads=4,
-                   delete_on_exit=True) as fc:
-        r = repr(fc)
-        assert r.startswith("FileCache('repr-test',")
-        assert 'anonymous=True' in r
-        assert 'lock_timeout=30' in r
-        assert 'nthreads=4' in r
-
-
 @pytest.mark.parametrize('form', ('file:///', 'FILE:///', 'file://localhost/',
                                   'file://LocalHost/', 'file:/'))
 def test_split_url_file_uri_forms(tmp_path, form):
@@ -3237,3 +3218,22 @@ def test_get_local_path_file_uri(tmp_path):
     with FileCache(None) as fc:
         assert fc.get_local_path(tmp_path.as_uri()) == tmp_path
         assert fc.get_local_path(FCPath(tmp_path.as_uri())) == tmp_path
+
+
+def test_filecache_repr_str():
+    with FileCache(cache_name=None) as fc:
+        r = repr(fc)
+        assert r.startswith('FileCache(None,')
+        assert 'anonymous=False' in r
+        assert 'lock_timeout=60' in r
+        assert 'nthreads=8' in r
+        assert str(fc) == str(fc.cache_dir)
+
+    # Named cache with non-default options
+    with FileCache('repr-test', anonymous=True, lock_timeout=30, nthreads=4,
+                   delete_on_exit=True) as fc:
+        r = repr(fc)
+        assert r.startswith("FileCache('repr-test',")
+        assert 'anonymous=True' in r
+        assert 'lock_timeout=30' in r
+        assert 'nthreads=4' in r
