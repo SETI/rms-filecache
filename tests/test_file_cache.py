@@ -3199,7 +3199,8 @@ def test_split_url_file_uri_percent_escapes(tmp_path):
     assert FileCache._split_url(path.as_uri()) == ('file', '', str(path))
 
 
-@pytest.mark.parametrize('uri', ('file://host/share/x', 'file://'))
+@pytest.mark.parametrize('uri', ('file://host/share/x', 'file://host', 'file://host/',
+                                 'file://'))
 def test_split_url_file_uri_rejected(uri):
     # Another host's files aren't supported, and a URI must name an absolute path
     with pytest.raises(ValueError):

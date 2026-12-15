@@ -10,7 +10,6 @@ import logging
 from logging import Logger
 import os
 from pathlib import Path
-import platform
 import sys
 import tempfile
 import time
@@ -481,21 +480,7 @@ class FileCache:
             while '//' in sub_path:  # Clean up badly appended paths
                 sub_path = sub_path.replace('//', '/')
             scheme = parts[0].lower()
-            if scheme == 'file':
-                # All file accesses are absolute
-                if platform.system() == 'Windows':  # pragma: no cover
-                    # file:///c:/dir/file
-                    # sub_path will be c:/dir/file so it's already absolute.
-                    # If the drive isn't specified, we have a problem and is_absolute
-                    # will fail.
-                    if not Path(sub_path).is_absolute():
-                        raise ValueError(f'Local file URL is not absolute: {url}')
-                else:
-                    # file:///dir/file
-                    # We have to add the / back on the beginning
-                    if sub_path:
-                        sub_path = f'/{sub_path}'
-                sub_path = str(Path(sub_path))
+            # file URIs were handled above
             if scheme not in _SCHEME_CLASSES:
                 raise ValueError(f'Unknown scheme {scheme} in {url}')
             return scheme, remote, sub_path
