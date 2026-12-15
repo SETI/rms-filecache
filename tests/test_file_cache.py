@@ -1531,6 +1531,22 @@ def test_retrieve_multi_locked_continues_after_a_file_cannot_be_stamped(
         assert fc.get_local_path(urls[2]).read_text() == '2'
 
 
+def test_retrieve_multi_locked_two_urls_translated_to_one_source_file(fake_storage):
+    # Two URLs that url_to_url maps to the same source file still have their own local
+    # copies, and each copy gets its own result and the source modification time
+    _make_fake_remote_files(fake_storage, 'shared', 1, mtime=1_000_000)
+
+    def translate(scheme, remote, path):
+        return 'fake://shared/f0000.txt' if remote == 'alias' else None
+
+    urls = ['fake://alias/one.txt', 'fake://alias/two.txt']
+    with FileCache(None, mp_safe=True, time_sensitive=True, url_to_url=translate) as fc:
+        rets = fc.retrieve(urls)
+        assert rets == fc.get_local_path(urls)
+        assert [p.read_text() for p in rets] == ['0', '0']
+        assert [p.stat().st_mtime for p in rets] == [1_000_000, 1_000_000]
+
+
 @pytest.mark.parametrize('exception_on_fail', [False, True])
 def test_retrieve_multi_locked_lock_recheck_that_cannot_open(
         fake_storage, monkeypatch, exception_on_fail):

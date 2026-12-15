@@ -294,16 +294,14 @@ class FileCacheSource(ABC):
         if not isinstance(nthreads, int) or nthreads <= 0:
             raise ValueError(f'nthreads must be a positive integer, got {nthreads}')
 
-        results = {}
-        for sub_path, result in self._download_object_parallel(sub_paths, local_paths,
-                                                               preserve_mtime, nthreads):
-            results[sub_path] = result
+        # Results are matched to requests by position, not by sub_path, because two
+        # requests can name the same sub_path with different local paths
+        results: dict[int, Path | BaseException] = {}
+        for idx, result in self._download_object_parallel(sub_paths, local_paths,
+                                                          preserve_mtime, nthreads):
+            results[idx] = result
 
-        ret = []
-        for sub_path in sub_paths:
-            ret.append(results[sub_path])
-
-        return ret
+        return [results[idx] for idx in range(len(sub_paths))]
 
     def _download_object(self,
                          sub_path: str,
@@ -317,18 +315,20 @@ class FileCacheSource(ABC):
                                   local_paths: Sequence[str | Path],
                                   preserve_mtime: bool,
                                   nthreads: int) -> Iterator[
-                                      tuple[str, Path | BaseException]]:
+                                      tuple[int, Path | BaseException]]:
+        """Download files in parallel, yielding (index, result) as each one ends."""
         with ThreadPoolExecutor(max_workers=nthreads) as executor:
-            future_to_paths = {executor.submit(self._download_object,
-                                               x[0], x[1], preserve_mtime): x[0]
-                               for x in zip(sub_paths, local_paths)}
-            for future in futures.as_completed(future_to_paths):
-                sub_path = future_to_paths[future]
+            future_to_idx = {executor.submit(self._download_object,
+                                             sub_path, local_path, preserve_mtime): idx
+                             for idx, (sub_path, local_path)
+                             in enumerate(zip(sub_paths, local_paths))}
+            for future in futures.as_completed(future_to_idx):
+                idx = future_to_idx[future]
                 exception = future.exception()
                 if not exception:
-                    yield sub_path, future.result()
+                    yield idx, future.result()
                 else:
-                    yield sub_path, exception
+                    yield idx, exception
 
     @abstractmethod
     def upload(self,
