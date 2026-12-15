@@ -495,8 +495,6 @@ class FileCache:
             while '//' in sub_path:  # Clean up badly appended paths
                 sub_path = sub_path.replace('//', '/')
             scheme = parts[0].lower()
-            if scheme in ('http', 'https'):
-                remote = FileCache._normalize_http_remote(remote)
             if scheme == 'file':
                 # All file accesses are absolute
                 if platform.system() == 'Windows':  # pragma: no cover
@@ -514,6 +512,9 @@ class FileCache:
                 sub_path = str(Path(sub_path))
             if scheme not in _SCHEME_CLASSES:
                 raise ValueError(f'Unknown scheme {scheme} in {url}')
+
+            if scheme in ('http', 'https'):
+                remote = FileCache._normalize_http_remote(remote)
             return scheme, remote, sub_path
         raise ValueError(f'URL {url} has more than one instance of ://')
 
