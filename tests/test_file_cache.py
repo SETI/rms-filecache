@@ -1433,12 +1433,31 @@ def test_retrieve_multi_locked_lock_failure_is_a_per_file_result(fake_storage, m
             fc.retrieve(urls[0])
 
 
+def _download_leaves_its_own_mtime(monkeypatch):
+    """Make fake:// downloads leave the download time, as an HTTP download does.
+
+    The fake source copies with shutil.copy2, which keeps the source's time and would
+    hide a missing stamp.
+    """
+    from filecache import FileCacheSourceFake
+
+    real_retrieve = FileCacheSourceFake.retrieve
+
+    def retrieve(self, sub_path, local_path, *args, **kwargs):
+        ret = real_retrieve(self, sub_path, local_path, *args, **kwargs)
+        os.utime(local_path, (5, 5))
+        return ret
+
+    monkeypatch.setattr(FileCacheSourceFake, 'retrieve', retrieve)
+
+
 def test_retrieve_multi_locked_sets_mtime_before_releasing_the_lock(
         fake_storage, monkeypatch):
     # In a time-sensitive cache, each download gets its source's modification time
     # while its lock is held, so it can't later land on a newer copy someone else has
     # downloaded once the lock was released
     urls = _make_fake_remote_files(fake_storage, 'stamped', 5, mtime=1_000_000)
+    _download_leaves_its_own_mtime(monkeypatch)
     mtimes_at_release = {}
     real_release_locks = FileCache._release_locks
 
@@ -1453,6 +1472,53 @@ def test_retrieve_multi_locked_sets_mtime_before_releasing_the_lock(
         paths = fc.retrieve(urls)
         assert [p.stat().st_mtime for p in paths] == [1_000_000] * 5
     assert mtimes_at_release == {f'f{n:04d}.txt': 1_000_000 for n in range(5)}
+
+
+def test_retrieve_multi_locked_restamps_a_file_another_process_downloaded(
+        fake_storage, monkeypatch):
+    # The other process may not be time-sensitive and may have left the download
+    # time, so a time-sensitive retrieval gives the file its source's time
+    urls = _make_fake_remote_files(fake_storage, 'peer', 2, mtime=1_000_000)
+    with FileCache(None, mp_safe=True, time_sensitive=True) as fc:
+        local_paths = fc.get_local_path(urls)
+        peer_lock = filelock.FileLock(fc._lock_path(local_paths[0]), timeout=0)
+        peer_lock.acquire()
+
+        def peer_download():
+            time.sleep(0.5)
+            local_paths[0].write_text('0')
+            os.utime(local_paths[0], (5, 5))
+            peer_lock.release()
+            fc._lock_path(local_paths[0]).unlink(missing_ok=True)
+
+        peer = threading.Thread(target=peer_download)
+        peer.start()
+        try:
+            paths = fc.retrieve(urls)
+        finally:
+            peer.join()
+        assert [p.stat().st_mtime for p in paths] == [1_000_000] * 2
+
+
+def test_retrieve_multi_locked_survives_a_failed_modification_time(
+        fake_storage, monkeypatch):
+    # A time that can't be looked up is unknown; with exception_on_fail=False it must
+    # not reach os.utime as an exception and end the whole retrieval
+    urls = _make_fake_remote_files(fake_storage, 'no-time', 3, mtime=1_000_000)
+    _download_leaves_its_own_mtime(monkeypatch)
+    real_modification_time = FileCache.modification_time
+
+    def modification_time(self, url, *args, **kwargs):
+        rets = real_modification_time(self, url, *args, **kwargs)
+        if isinstance(rets, list):
+            rets[1] = ConnectionError('metadata service unavailable')
+        return rets
+
+    monkeypatch.setattr(FileCache, 'modification_time', modification_time)
+    with FileCache(None, mp_safe=True, time_sensitive=True) as fc:
+        paths = fc.retrieve(urls, exception_on_fail=False)
+        assert all(isinstance(p, Path) for p in paths)
+        assert [p.stat().st_mtime for p in paths] == [1_000_000, 5, 1_000_000]
 
 
 def test_release_locks_releases_every_lock_when_one_fails(tmp_path):

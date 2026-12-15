@@ -1415,9 +1415,13 @@ class FileCache:
         if self._time_sensitive:
             urls: list[str | Path] = [f'{source._src_prefix_}{sub_path}'
                                       for source, sub_path in zip(sources, sub_paths)]
-            source_times = cast(list[Union[float, None]],
-                                self.modification_time(
-                                    urls, exception_on_fail=exception_on_fail))
+            # A time that couldn't be looked up is unknown, like a source that
+            # reports none, and is not an exception for later code to trip over
+            source_times = [
+                None if isinstance(source_time, BaseException) else source_time
+                for source_time in cast(list[Union[float, BaseException, None]],
+                                        self.modification_time(
+                                            urls, exception_on_fail=exception_on_fail))]
         else:
             source_times = [None] * len(sources)
 
@@ -1711,16 +1715,22 @@ class FileCache:
 
         source_dict: dict[str, list[tuple[int, FileCacheSource, str, Path]]] = {}
 
-        # Files whose modification time is already right: set as they were downloaded,
-        # or supplied by another process, which set it itself
+        # Files whose modification time was set as they were downloaded, while their
+        # locks were held. A file another process downloaded is not among them: that
+        # process may not be time-sensitive and may have left the download time, so it
+        # is stamped at the end like any other.
         stamped: set[int] = set()
 
         if self._time_sensitive:
             urls: list[str | Path] = [f'{source._src_prefix_}{sub_path}'
                                       for source, sub_path in zip(sources, sub_paths)]
-            source_times = cast(list[Union[float, None]],
-                                self.modification_time(
-                                    urls, exception_on_fail=exception_on_fail))
+            # A time that couldn't be looked up is unknown, like a source that
+            # reports none, and is not an exception for later code to trip over
+            source_times = [
+                None if isinstance(source_time, BaseException) else source_time
+                for source_time in cast(list[Union[float, BaseException, None]],
+                                        self.modification_time(
+                                            urls, exception_on_fail=exception_on_fail))]
         else:
             source_times = [None] * len(sources)
 
@@ -1819,7 +1829,6 @@ class FileCache:
             for idx, url, local_path, lock_path, source, sub_path in wait_to_appear:
                 if local_path.is_file():
                     func_ret[idx] = local_path
-                    stamped.add(idx)
                     self._log_debug(f'  Downloaded elsewhere: {url}')
                     continue
                 if not lock_path.is_file():
