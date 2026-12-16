@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from urllib.parse import quote_from_bytes
 from typing import (cast,
                     Any,
                     Callable,
@@ -264,6 +265,16 @@ class FCPath:
                 continue
             if not isinstance(path, (str, Path, FCPath)):
                 raise TypeError(f'path {path!r} is not a str, Path, or FCPath')
+            if isinstance(path, str) and _is_local_file_uri(path):
+                # A file URI names a local path, and is stored as one, so that it
+                # behaves exactly like that path
+                from .file_cache import FileCache  # Circular import avoidance
+                path = FileCache._file_uri_to_path(path)
+            elif isinstance(path, str) and path[:6].lower() == 'file:/':
+                # A file URI naming another host stays a URI, with its scheme in the
+                # lowercase that is recognized, so that its authority is not mistaken
+                # for part of a local path
+                path = 'file' + path[4:]
             path = str(path)
             if not path:
                 continue
@@ -2062,18 +2073,45 @@ class FCPath:
         if not self.is_absolute():
             raise ValueError("relative path can't be expressed as a file URI")
 
-        if not self.is_local() or self.path.startswith('file://'):
+        if not self.is_local():
             return self._path
 
+        # Characters that can't appear in a URI are percent-encoded, as pathlib does, so
+        # that from_uri() gives back the same path
         drive, root, subpath = FCPath._split_parts(self._path)
         if len(drive) == 2:
             # It's a path on a local drive => 'file:///c:/a/b'
-            return f'file:///{self._path}'
+            return f'file:///{drive}{_quote_path(self._path[len(drive):])}'
         elif drive:
             # It's a path on a network drive => 'file://host/share/a/b'
-            return f'file:{self._path}'
+            return f'file:{_quote_path(self._path)}'
         # It's a posix path => 'file:///etc/hosts'
-        return f'file://{self._path}'
+        return f'file://{_quote_path(self._path)}'
+
+
+def _quote_path(path: str) -> str:
+    """Percent-encode a native path for a file URI, as pathlib does.
+
+    The path is encoded as the file system encodes names, so a name that is not valid
+    UTF-8 is written with the bytes it has, such as ``%FF``, rather than raising.
+    """
+    return quote_from_bytes(os.fsencode(path))
+
+
+def _is_local_file_uri(path: str) -> bool:
+    """Whether a string is a file URI naming a file on this machine.
+
+    That is ``file:/path``, ``file:///path`` or ``file://localhost/path``, with the
+    scheme in any case. A file URI that names another host is not, and is kept as a
+    URI, which :class:`FileCache` refuses.
+    """
+    if path[:6].lower() != 'file:/':
+        return False
+    rest = path[5:].replace('\\', '/')
+    if not rest.startswith('//'):
+        return True
+    authority = rest[2:].split('/', 1)[0]
+    return authority.lower() in ('', 'localhost')
 
 
 def _translate2(pat: str,

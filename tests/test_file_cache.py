@@ -3512,6 +3512,42 @@ def test_modification_time_caching_multi(time_sensitive, cache_metadata, mp_safe
             assert lp[2].stat().st_mtime == mtime_lp_orig[2]
 
 
+@pytest.mark.parametrize('form', ('file:///', 'FILE:///', 'file://localhost/',
+                                  'file://LocalHost/', 'file:/'))
+def test_split_url_file_uri_forms(tmp_path, form):
+    # RFC 8089: all of these name the same local path. Built from a native absolute
+    # path, which on Windows starts with its drive.
+    native = tmp_path.as_posix().lstrip('/')
+    assert FileCache._split_url(f'{form}{native}') == ('file', '', str(tmp_path))
+
+
+def test_split_url_file_uri_percent_escapes(tmp_path):
+    path = tmp_path / 'a b'
+    assert FileCache._split_url(path.as_uri()) == ('file', '', str(path))
+
+
+@pytest.mark.parametrize('uri', ('file://host/share/x', 'file://host', 'file://host/',
+                                 'file://'))
+def test_split_url_file_uri_rejected(uri):
+    # Another host's files aren't supported, and a URI must name an absolute path
+    with pytest.raises(ValueError):
+        FileCache._split_url(uri)
+
+
+@pytest.mark.skipif(platform.system() == 'Windows',
+                    reason='a drive letter is an absolute path on Windows')
+def test_split_url_file_uri_drive_on_posix():
+    # A Windows drive path is not absolute on POSIX
+    with pytest.raises(ValueError):
+        FileCache._split_url('file:///C:/x')
+
+
+def test_get_local_path_file_uri(tmp_path):
+    with FileCache(None) as fc:
+        assert fc.get_local_path(tmp_path.as_uri()) == tmp_path
+        assert fc.get_local_path(FCPath(tmp_path.as_uri())) == tmp_path
+
+
 def test_filecache_repr_str():
     with FileCache(cache_name=None) as fc:
         r = repr(fc)
@@ -3529,3 +3565,57 @@ def test_filecache_repr_str():
         assert 'anonymous=True' in r
         assert 'lock_timeout=30' in r
         assert 'nthreads=4' in r
+
+
+@pytest.mark.parametrize('scheme', ('http', 'https', 'HTTPS'))
+def test_http_host_case_shares_source_and_cache_dir(scheme):
+    # Host names are case-insensitive (RFC 3986 section 3.2.2), so the same server
+    # spelled with different case is one source with one cache directory
+    with FileCache(None) as fc:
+        lower = fc.get_local_path(f'{scheme}://pds-rings.seti.org/a/b.txt')
+        mixed = fc.get_local_path(f'{scheme}://PDS-Rings.SETI.org/a/b.txt')
+        assert lower == mixed
+        assert lower.relative_to(fc.cache_dir).parts[0] == 'http_pds-rings.seti.org'
+        source1, _, _ = fc._get_source_and_paths(
+            f'{scheme}://pds-rings.seti.org/a/b.txt', None, None, None)
+        source2, _, _ = fc._get_source_and_paths(
+            f'{scheme}://PDS-Rings.SETI.org/a/b.txt', None, None, None)
+        assert source1 is source2
+
+
+def test_http_host_case_keeps_path_userinfo_and_port():
+    # Only the host is case-insensitive: the path and any user information are not
+    assert FileCache._split_url('https://User:PassWord@Example.COM:8080/Dir/File.TXT') == (
+        'https', 'User:PassWord@example.com:8080', 'Dir/File.TXT')
+    assert FileCache._split_url('http://Example.COM') == ('http', 'example.com', '')
+    # A query or fragment with no path before it keeps its case
+    assert FileCache._split_url('https://Example.COM?Token=AbC') == (
+        'https', 'example.com?Token=AbC', '')
+    assert FileCache._split_url('https://Example.COM#Part') == (
+        'https', 'example.com#Part', '')
+    assert FileCache._split_url('https://User@Example.COM:8080?Q=A#F') == (
+        'https', 'User@example.com:8080?Q=A#F', '')
+    # An IPv6 literal's hex digits are lowercased, but not its zone ID, which names a
+    # case-sensitive network interface
+    assert FileCache._split_url('http://[FE80::ABCD%25EthA]:8080/x') == (
+        'http', '[fe80::abcd%25EthA]:8080', 'x')
+    assert FileCache._split_url('http://[2001:DB8::1]/x') == ('http', '[2001:db8::1]', 'x')
+
+
+def test_http_host_case_translators_see_the_normalized_host():
+    seen = []
+
+    def url_to_path(scheme, remote, path, cache_dir, cache_subdir):
+        seen.append(remote)
+        return None
+
+    with FileCache(None, url_to_path=url_to_path) as fc:
+        fc.get_local_path('https://Example.COM/a.txt')
+    assert seen == ['example.com']
+
+
+def test_cloud_bucket_case_is_kept():
+    # Bucket names are not host names; some legacy S3 bucket names are mixed case
+    assert FileCache._split_url('s3://My-Legacy-Bucket/a.txt') == (
+        's3', 'My-Legacy-Bucket', 'a.txt')
+    assert FileCache._split_url('gs://bucket/A.txt') == ('gs', 'bucket', 'A.txt')
