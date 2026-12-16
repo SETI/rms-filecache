@@ -1513,9 +1513,13 @@ class FileCache:
         if self._time_sensitive:
             urls: list[str | Path] = [f'{source._src_prefix_}{sub_path}'
                                       for source, sub_path in zip(sources, sub_paths)]
-            source_times = cast(list[Union[float, None]],
-                                self.modification_time(
-                                    urls, exception_on_fail=exception_on_fail))
+            # A time that couldn't be looked up is unknown, like a source that
+            # reports none, and is not an exception for later code to trip over
+            source_times = [
+                None if isinstance(source_time, BaseException) else source_time
+                for source_time in cast(list[Union[float, BaseException, None]],
+                                        self.modification_time(
+                                            urls, exception_on_fail=exception_on_fail))]
         else:
             source_times = [None] * len(sources)
 
@@ -1610,6 +1614,218 @@ class FileCache:
 
         return cast(list[Union[Path, Exception]], func_ret)
 
+    #: Most lock files held open at once by a multi-file retrieval, before the limit
+    #: on open files is taken into account
+    _MAX_LOCK_GROUP_SIZE = 128
+
+    @classmethod
+    def _lock_group_size(cls, nthreads: int) -> int:
+        """Return how many files a multi-file retrieval locks and downloads at a time.
+
+        Each held lock is an open file descriptor. The group is kept to a quarter of the
+        process's soft limit on open files, leaving the rest for the download
+        connections and whatever else the process has open, but is made at least twice
+        `nthreads` where that limit allows, so that every download thread has work.
+
+        Parameters:
+            nthreads: The number of download threads.
+
+        Returns:
+            The group size, at least 1.
+        """
+        size = max(cls._MAX_LOCK_GROUP_SIZE, 2 * nthreads)
+        try:
+            import resource
+            soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        except (ImportError, OSError, ValueError):  # pragma: no cover
+            return size  # Windows has no such limit to stay under
+        if soft_limit != resource.RLIM_INFINITY:
+            size = min(size, soft_limit // 4)
+        return max(size, 1)
+
+    def _retrieve_locked_group(self,
+                               source: FileCacheSource,
+                               source_pfx: str,
+                               items: list[tuple[int, str, Path, float | None]],
+                               nthreads: int,
+                               exception_on_fail: bool,
+                               func_ret: list[Path | BaseException | None],
+                               files_not_exist: list[str],
+                               wait_to_appear: list[tuple[int, str, Path, Path,
+                                                          FileCacheSource, str]],
+                               stamped: set[int]
+                               ) -> None:
+        """Lock, download and unlock one group of files from a single source.
+
+        Parameters:
+            source: The source the files come from.
+            source_pfx: The source's URL prefix.
+            items: (index into func_ret, sub_path, local_path, source modification
+                time or None) for each file.
+            nthreads: The number of download threads.
+            exception_on_fail: If True, a lock file that cannot be created raises its
+                exception; if False, it is that file's result, like a failed download.
+            func_ret: The results of the whole retrieval, updated in place.
+            files_not_exist: URLs that could not be retrieved, appended to.
+            wait_to_appear: Files another process is downloading, appended to.
+            stamped: Indexes of the files whose modification time was set here, added
+                to.
+        """
+        # We first loop through the local paths and try to acquire locks on all
+        # the files. If we fail to get a lock on a file, it must be downloading
+        # somewhere else, so we just remove it from the list of files to download
+        # right now and then wait for it to appear later.
+        lock_list: list[tuple[Path, filelock.BaseFileLock]] = []
+        source_idxes = []
+        source_sub_paths = []
+        source_local_paths = []
+        source_times = []
+        try:
+            for idx, sub_path, local_path, source_time in items:
+                lock_path = self._lock_path(local_path)
+                # We don't actually want to wait for a lock to clear, we just want
+                # to know if someone else is downloading the file right now
+                lock = filelock.FileLock(lock_path, timeout=0)
+                try:
+                    lock.acquire()
+                except filelock.Timeout:
+                    self._log_debug(f'    Failed to lock: {sub_path}')
+                    wait_to_appear.append((idx, f'{source_pfx}{sub_path}', local_path,
+                                           lock_path, source, sub_path))
+                    continue
+                except OSError as e:
+                    # The lock file could not be created at all, for example because
+                    # its directory is read-only or the process is out of file
+                    # descriptors. A caller that asked for per-file results gets it as
+                    # this file's result, like a failed download.
+                    self._log_debug(f'    Failed to create lock for {sub_path}: {e!r}')
+                    if exception_on_fail:
+                        raise
+                    files_not_exist.append(f'{source_pfx}{sub_path}')
+                    func_ret[idx] = e
+                    continue
+                lock_list.append((lock_path, lock))
+                source_idxes.append(idx)
+                source_sub_paths.append(sub_path)
+                source_local_paths.append(local_path)
+                source_times.append(source_time)
+
+            if not source_sub_paths:
+                return  # Every file in the group is locked elsewhere or failed
+
+            # Now we can actually download the files that we locked. We intentionally
+            # don't use preserve_mtime here because we already went to the effort of
+            # retrieving the modification_times earlier and we don't want to possibly
+            # cause additional server round trips to retrieve information we already
+            # have.
+            rets = source.retrieve_multi(source_sub_paths, source_local_paths,
+                                         preserve_mtime=False,
+                                         nthreads=nthreads)
+            assert len(source_sub_paths) == len(rets)
+            for ret, sub_path in zip(rets, source_sub_paths):
+                if isinstance(ret, Exception):
+                    self._log_debug(f'    Download failed: {sub_path} {ret}')
+                    files_not_exist.append(f'{source_pfx}{sub_path}')
+                else:
+                    self._log_debug(f'    Successfully downloaded: {sub_path}')
+                    self._download_counter += 1
+
+            # Record the results, setting each downloaded file's modification time
+            # while its lock is still held, so that it can't land on a newer copy
+            # another process downloads once the lock is released
+            for source_ret, source_idx, source_time, sub_path in zip(
+                    rets, source_idxes, source_times, source_sub_paths):
+                func_ret[source_idx] = source_ret
+                if self._stamp_or_record(source_ret, source_time, source_idx,
+                                         f'{source_pfx}{sub_path}', func_ret,
+                                         files_not_exist):
+                    stamped.add(source_idx)
+        finally:
+            # Release all the locks, even if something above raised
+            self._release_locks(lock_list)
+
+    def _stamp_or_record(self,
+                         ret: Path | BaseException,
+                         source_time: float | None,
+                         idx: int,
+                         url: str,
+                         func_ret: list[Path | BaseException | None],
+                         files_not_exist: list[str]) -> bool:
+        """Stamp a download, or record the failure to as that file's result.
+
+        A file can vanish between its download and its stamp, for example if another
+        caller unlinks it. That is a failure of this one file, so it becomes the file's
+        result and the rest of the batch carries on.
+
+        Parameters:
+            ret: The download's result: the local path, or the exception it raised.
+            source_time: The source file's modification time, or None if not known.
+            idx: The file's index in `func_ret`.
+            url: The file's URL, for `files_not_exist`.
+            func_ret: The results of the whole retrieval, updated in place.
+            files_not_exist: URLs that could not be retrieved, appended to.
+
+        Returns:
+            True if the modification time was set.
+        """
+        try:
+            return self._stamp_download(ret, source_time)
+        except OSError as e:
+            self._log_debug(f'    Failed to set modification time of {url}: {e!r}')
+            func_ret[idx] = e
+            files_not_exist.append(url)
+            return False
+
+    def _stamp_download(self,
+                        ret: Path | BaseException,
+                        source_time: float | None) -> bool:
+        """Set a freshly downloaded file's modification time to its source's.
+
+        Only done for a time-sensitive cache, which compares the two to decide whether
+        a cached file is current. Must be called while the file's lock is held.
+
+        Parameters:
+            ret: The download's result: the local path, or the exception it raised.
+            source_time: The source file's modification time, or None if not known.
+
+        Returns:
+            True if the modification time was set.
+        """
+        if (not self._time_sensitive or source_time is None
+                or isinstance(ret, BaseException)):
+            return False
+        os.utime(ret, (source_time, source_time))
+        self._log_debug(f'  Set modification time of {ret} to {source_time}')
+        return True
+
+    def _release_locks(self,
+                       lock_list: list[tuple[Path, filelock.BaseFileLock]]) -> None:
+        """Release and delete every lock in the list, even if some of them fail.
+
+        A lock that can't be released or deleted is logged and the rest are still
+        released, so one failure neither leaves the others held nor replaces whatever
+        error the caller is already handling.
+
+        There is a potential race condition here, because after we release a lock but
+        before we delete it, someone else could notice the file isn't downloaded and
+        lock it for another download attempt, and then we would delete someone else's
+        lock (because on Linux locks are only advisory). However, we have to do it in
+        this order because otherwise it won't work on Windows, where locks are not just
+        advisory. The worst that could happen is that the file is downloaded twice.
+
+        Parameters:
+            lock_list: (lock path, lock) for each held lock.
+        """
+        for lock_path, lock in lock_list:
+            try:
+                lock.release()
+            except Exception as e:
+                self._log_debug(f'    Failed to release lock {lock_path}: {e!r}')
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError as e:
+                self._log_debug(f'    Failed to delete lock {lock_path}: {e!r}')
+
     def _retrieve_multi_locked(self,
                                sources: list[FileCacheSource],
                                sub_paths: list[str],
@@ -1626,16 +1842,27 @@ class FileCache:
 
         files_not_exist = []
 
-        wait_to_appear = []  # Locked by another process (they are downloading it)
+        # Locked by another process (they are downloading it)
+        wait_to_appear: list[tuple[int, str, Path, Path, FileCacheSource, str]] = []
 
         source_dict: dict[str, list[tuple[int, FileCacheSource, str, Path]]] = {}
+
+        # Files whose modification time was set as they were downloaded, while their
+        # locks were held. A file another process downloaded is not among them: that
+        # process may not be time-sensitive and may have left the download time, so it
+        # is stamped at the end like any other.
+        stamped: set[int] = set()
 
         if self._time_sensitive:
             urls: list[str | Path] = [f'{source._src_prefix_}{sub_path}'
                                       for source, sub_path in zip(sources, sub_paths)]
-            source_times = cast(list[Union[float, None]],
-                                self.modification_time(
-                                    urls, exception_on_fail=exception_on_fail))
+            # A time that couldn't be looked up is unknown, like a source that
+            # reports none, and is not an exception for later code to trip over
+            source_times = [
+                None if isinstance(source_time, BaseException) else source_time
+                for source_time in cast(list[Union[float, BaseException, None]],
+                                        self.modification_time(
+                                            urls, exception_on_fail=exception_on_fail))]
         else:
             source_times = [None] * len(sources)
 
@@ -1688,66 +1915,23 @@ class FileCache:
             for sub_path in orig_source_sub_paths:
                 self._log_debug(f'      {sub_path}')
 
-            # We first loop through the local paths and try to acquire locks on all
-            # the files. If we fail to get a lock on a file, it must be downloading
-            # somewhere else, so we just remove it from the list of files to download
-            # right now and then wait for it to appear later.
-            lock_list = []
-            source_idxes = []
-            source_sub_paths = []
-            source_local_paths = []
-            for idx, sub_path, local_path in zip(orig_source_idxes,
-                                                 orig_source_sub_paths,
-                                                 orig_source_local_paths):
-                lock_path = self._lock_path(local_path)
-                # We don't actually want to wait for a lock to clear, we just want
-                # to know if someone else is downloading the file right now
-                lock = filelock.FileLock(lock_path, timeout=0)
-                try:
-                    lock.acquire()
-                except filelock.Timeout:
-                    self._log_debug(f'    Failed to lock: {sub_path}')
-                    wait_to_appear.append((idx, f'{source_pfx}{sub_path}', local_path,
-                                           lock_path, source, sub_path))
-                    continue
-                lock_list.append((lock_path, lock))
-                source_idxes.append(idx)
-                source_sub_paths.append(sub_path)
-                source_local_paths.append(local_path)
-
-            # Now we can actually download the files that we locked. We intentionally
-            # don't use preserve_mtime here because we already went to the effort of
-            # retrieving the modification_times earlier and we don't want to possibly
-            # cause additional server round trips to retrieve information we already have.
-            rets = source.retrieve_multi(source_sub_paths, source_local_paths,
-                                         preserve_mtime=False,
-                                         nthreads=nthreads)
-            assert len(source_sub_paths) == len(rets)
-            for ret, sub_path in zip(rets, source_sub_paths):
-                if isinstance(ret, Exception):
-                    self._log_debug(f'    Download failed: {sub_path} {ret}')
-                    files_not_exist.append(f'{source_pfx}{sub_path}')
-                else:
-                    self._log_debug(f'    Successfully downloaded: {sub_path}')
-                    self._download_counter += 1
-
-            # Release all the locks
-            for lock_path, lock in lock_list:
-                # There is a potential race condition here in the case of a raised
-                # exception, because after we release the lock but before we delete
-                # it, someone else could notice the file isn't downloaded and lock
-                # it for another download attempt, and then we would delete someone
-                # else's lock (because on Linux locks are only advisory). However,
-                # we have to do it in this order because otherwise it won't work on
-                # Windows, where locks are not just advisory. However, the worst
-                # that could happen is we end up attempting to download the file
-                # twice.
-                lock.release()
-                lock_path.unlink(missing_ok=True)
-
-            # Record the results
-            for source_ret, source_idx in zip(rets, source_idxes):
-                func_ret[source_idx] = source_ret
+            # The files are locked, downloaded and unlocked a group at a time. Each
+            # held lock is an open file, so locking the whole batch first would hold one
+            # descriptor per file for the length of the batch, and a batch larger than
+            # the process's open-file limit could never succeed. Download concurrency
+            # is governed by nthreads, so a group comfortably larger than that costs
+            # nothing in throughput.
+            group_size = self._lock_group_size(nthreads)
+            source_items = [(idx, sub_path, local_path, source_times[idx])
+                            for idx, sub_path, local_path in zip(orig_source_idxes,
+                                                                 orig_source_sub_paths,
+                                                                 orig_source_local_paths)]
+            for group_start in range(0, len(source_items), group_size):
+                self._retrieve_locked_group(
+                    source, source_pfx,
+                    source_items[group_start:group_start + group_size],
+                    nthreads, exception_on_fail, func_ret, files_not_exist,
+                    wait_to_appear, stamped)
 
         # If wait_to_appear is not empty, then we failed to acquire at least one lock,
         # which means that another process was downloading the file. So now we just
@@ -1797,6 +1981,15 @@ class FileCache:
                     # Lock is actively held -- another process is still downloading.
                     new_wait_to_appear.append(
                         (idx, url, local_path, lock_path, source, sub_path))
+                except OSError as e:
+                    # The lock file could not be opened, as in the first lock pass
+                    self._log_debug(f'  Failed to re-check lock for {url}: {e!r}')
+                    if exception_on_fail:
+                        self._release_locks([(item[3], item[4])
+                                             for item in stale_lock_items])
+                        raise
+                    func_ret[idx] = e
+                    files_not_exist.append(url)
 
             # Download all files whose stale locks we have just acquired, grouped by
             # source so that retrieve_multi can fetch them in parallel.
@@ -1817,23 +2010,26 @@ class FileCache:
                 s_source = items[0][5]
                 s_sub_paths = [it[6] for it in items]
 
-                rets = s_source.retrieve_multi(s_sub_paths, s_local_paths,
-                                               preserve_mtime=False, nthreads=nthreads)
-                for idx, url, ret in zip(s_idxes, s_urls, rets):
-                    func_ret[idx] = ret
-                    if isinstance(ret, Exception):
-                        files_not_exist.append(url)
-                        self._log_debug(
-                            f'  Stale lock recovery download failed: '
-                            f'{url}: {ret!r}')
-                    else:
-                        self._download_counter += 1
-                        self._log_debug(
-                            f'  Re-downloaded after stale lock recovery: {url}')
-
-                for s_lock, s_lock_path in zip(s_locks, s_lock_paths):
-                    s_lock.release()
-                    s_lock_path.unlink(missing_ok=True)
+                try:
+                    rets = s_source.retrieve_multi(s_sub_paths, s_local_paths,
+                                                   preserve_mtime=False,
+                                                   nthreads=nthreads)
+                    for idx, url, ret in zip(s_idxes, s_urls, rets):
+                        func_ret[idx] = ret
+                        if isinstance(ret, Exception):
+                            files_not_exist.append(url)
+                            self._log_debug(
+                                f'  Stale lock recovery download failed: '
+                                f'{url}: {ret!r}')
+                        else:
+                            self._download_counter += 1
+                            self._log_debug(
+                                f'  Re-downloaded after stale lock recovery: {url}')
+                            if self._stamp_or_record(ret, source_times[idx], idx, url,
+                                                     func_ret, files_not_exist):
+                                stamped.add(idx)
+                finally:
+                    self._release_locks(list(zip(s_lock_paths, s_locks)))
 
             if not new_wait_to_appear:
                 break
@@ -1866,6 +2062,8 @@ class FileCache:
                 if isinstance(ret_val, Exception):
                     continue
                 if source_time is None:
+                    continue
+                if idx in stamped:
                     continue
                 os.utime(local_path, (source_time, source_time))
                 self._log_debug(f'  Set modification time of {local_path} to '
