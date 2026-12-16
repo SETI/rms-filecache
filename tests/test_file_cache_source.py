@@ -2,11 +2,14 @@
 # tests/test_file_cache_source.py
 ################################################################################
 
+import datetime
 import pathlib
 from pathlib import Path
 import pytest
 import shutil
 import os
+
+from botocore.stub import Stubber
 
 from filecache import (FileCacheSource,
                        FileCacheSourceFile,
@@ -433,3 +436,45 @@ def test_filecachesource_repr_str():
     r = repr(src_fake)
     assert r == "FileCacheSourceFake('fake', 'fake-bucket', anonymous=False)"
     assert str(src_fake) == 'fake://fake-bucket'
+
+
+def test_source_s3_iterdir_metadata_reads_every_page():
+    # list_objects_v2 returns at most 1000 keys per call, so a larger directory comes
+    # back in pages; every page must be listed, not only the first
+    src = FileCacheSourceS3('s3', 'rms-filecache-tests', anonymous=True)
+    mtime = datetime.datetime(2024, 1, 2, tzinfo=datetime.timezone.utc)
+    params = {'Bucket': 'rms-filecache-tests', 'Prefix': 'dir/', 'Delimiter': '/'}
+    stubber = Stubber(src._client)
+    stubber.add_response('list_objects_v2',
+                         {'IsTruncated': True, 'NextContinuationToken': 'page2',
+                          'Contents': [{'Key': 'dir/a.txt', 'LastModified': mtime,
+                                        'Size': 1}],
+                          'CommonPrefixes': [{'Prefix': 'dir/sub1/'}]},
+                         params)
+    stubber.add_response('list_objects_v2',
+                         {'IsTruncated': True, 'NextContinuationToken': 'page3',
+                          'Contents': [{'Key': 'dir/b.txt', 'LastModified': mtime,
+                                        'Size': 2}],
+                          'CommonPrefixes': [{'Prefix': 'dir/sub2/'}]},
+                         {**params, 'ContinuationToken': 'page2'})
+    # The directory's own marker object is not one of its entries; an object without a
+    # modification time is listed without one; entries without a name are skipped
+    stubber.add_response('list_objects_v2',
+                         {'IsTruncated': False,
+                          'Contents': [{'Key': 'dir/', 'LastModified': mtime, 'Size': 0},
+                                       {'Key': 'dir/c.txt', 'Size': 3},
+                                       {'LastModified': mtime, 'Size': 4}],
+                          'CommonPrefixes': [{}]},
+                         {**params, 'ContinuationToken': 'page3'})
+    with stubber:
+        listing = sorted(src.iterdir_metadata('dir'))
+    stubber.assert_no_pending_responses()
+
+    prefix = 's3://rms-filecache-tests/dir'
+    file_meta = {'is_dir': False, 'mtime': mtime.timestamp()}
+    dir_meta = {'is_dir': True, 'mtime': None, 'size': None}
+    assert listing == [(f'{prefix}/a.txt', {**file_meta, 'size': 1}),
+                       (f'{prefix}/b.txt', {**file_meta, 'size': 2}),
+                       (f'{prefix}/c.txt', {'is_dir': False, 'mtime': None, 'size': 3}),
+                       (f'{prefix}/sub1', dir_meta),
+                       (f'{prefix}/sub2', dir_meta)]
