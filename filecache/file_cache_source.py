@@ -1655,41 +1655,37 @@ class FileCacheSourceS3(FileCacheSource):
             sub_prefix = f'{sub_path}/'
         else:
             sub_prefix = ''
-        response = self._client.list_objects_v2(Bucket=self._bucket_name,
-                                                Prefix=sub_prefix, Delimiter='/')
-
-        if response is not None:
+        # list_objects_v2 returns at most 1000 keys per call, so a larger directory
+        # comes back in pages, all of which must be read (#65)
+        paginator = self._client.get_paginator('list_objects_v2')
+        for page in paginator.paginate(Bucket=self._bucket_name, Prefix=sub_prefix,
+                                       Delimiter='/'):
             # Yield filenames with metadata
-            contents = response.get('Contents')
-            if contents is not None:
-                for content in contents:
-                    name = content.get('Key')
-                    if name is not None:
-                        if name.rstrip('/') != sub_path:
-                            mtime_obj = content.get('LastModified')
-                            mtime = None
-                            if mtime_obj is not None:
-                                mtime = mtime_obj.timestamp()
-                            metadata = {
-                                'is_dir': False,
-                                'mtime': mtime,
-                                'size': content.get('Size', None)
-                            }
-                            yield f'{self._src_prefix_}{name}', metadata
+            for content in page.get('Contents', []):
+                name = content.get('Key')
+                if name is not None and name.rstrip('/') != sub_path:
+                    mtime_obj = content.get('LastModified')
+                    mtime = None
+                    if mtime_obj is not None:
+                        mtime = mtime_obj.timestamp()
+                    metadata = {
+                        'is_dir': False,
+                        'mtime': mtime,
+                        'size': content.get('Size', None)
+                    }
+                    yield f'{self._src_prefix_}{name}', metadata
 
             # Yield sub-directories with metadata
-            contents2 = response.get('CommonPrefixes', [])
-            if contents2 is not None:
-                for content2 in contents2:
-                    prefix = content2.get('Prefix')
-                    if prefix is not None:
-                        prefix = str(prefix).rstrip('/')
-                        metadata = {
-                            'is_dir': True,
-                            'mtime': None,  # Directories don't have mod dates in S3
-                            'size': None   # Directories don't have sizes in S3
-                        }
-                        yield f'{self._src_prefix_}{prefix}', metadata
+            for content2 in page.get('CommonPrefixes', []):
+                prefix = content2.get('Prefix')
+                if prefix is not None:
+                    prefix = str(prefix).rstrip('/')
+                    metadata = {
+                        'is_dir': True,
+                        'mtime': None,  # Directories don't have mod dates in S3
+                        'size': None   # Directories don't have sizes in S3
+                    }
+                    yield f'{self._src_prefix_}{prefix}', metadata
 
     def unlink(self,
                sub_path: str,
