@@ -10,11 +10,11 @@ import logging
 from logging import Logger
 import os
 from pathlib import Path
-import platform
 import sys
 import tempfile
 import time
 from types import TracebackType
+from urllib.parse import unquote_to_bytes
 from typing import (cast,
                     Any,
                     IO,
@@ -483,6 +483,17 @@ class FileCache:
     @staticmethod
     def _split_url(url: str) -> tuple[str, str, str]:
         url = url.replace('\\', '/')
+        if url[:6].lower() == 'file:/':
+            # Handled here rather than below so that every RFC 8089 spelling of a local
+            # file, including file:/path with no authority, means the same path
+            path = FileCache._file_uri_to_path(url)
+            if path.startswith('//'):
+                raise ValueError(
+                    f'File URI {url!r} names a file on another host; only local files '
+                    'are supported, written as file:///path')
+            if not Path(path).is_absolute():
+                raise ValueError(f'Local file URL is not absolute: {url}')
+            return 'file', '', str(Path(path))
         parts = url.split('://')
         if len(parts) == 1:
             # We default to local files
@@ -501,21 +512,7 @@ class FileCache:
             while '//' in sub_path:  # Clean up badly appended paths
                 sub_path = sub_path.replace('//', '/')
             scheme = parts[0].lower()
-            if scheme == 'file':
-                # All file accesses are absolute
-                if platform.system() == 'Windows':  # pragma: no cover
-                    # file:///c:/dir/file
-                    # sub_path will be c:/dir/file so it's already absolute.
-                    # If the drive isn't specified, we have a problem and is_absolute
-                    # will fail.
-                    if not Path(sub_path).is_absolute():
-                        raise ValueError(f'Local file URL is not absolute: {url}')
-                else:
-                    # file:///dir/file
-                    # We have to add the / back on the beginning
-                    if sub_path:
-                        sub_path = f'/{sub_path}'
-                sub_path = str(Path(sub_path))
+            # file URIs were handled above
             if scheme not in _SCHEME_CLASSES:
                 raise ValueError(f'Unknown scheme {scheme} in {url}')
 
@@ -523,6 +520,72 @@ class FileCache:
                 remote = FileCache._normalize_http_remote(remote)
             return scheme, remote, sub_path
         raise ValueError(f'URL {url} has more than one instance of ://')
+
+    @staticmethod
+    def _unquote_path(path: str) -> str:
+        """Decode the percent-escapes in the path of a file URI to a native path.
+
+        The escapes stand for the bytes of the file name, so they are decoded as the
+        file system decodes names: a name that is not valid UTF-8, such as ``%FF``, keeps
+        its bytes instead of becoming a replacement character.
+
+        Parameters:
+            path: The path part of the URI.
+
+        Returns:
+            The decoded path.
+        """
+        return os.fsdecode(unquote_to_bytes(path))
+
+    @staticmethod
+    def _file_uri_to_path(uri: str) -> str:
+        """Convert a ``file:`` URI to the local path it names, following RFC 8089.
+
+        Accepted forms, where the scheme may be in any case:
+
+        - ``file:///path``, the usual form, which ``pathlib.Path.as_uri`` produces;
+        - ``file://localhost/path``, which RFC 8089 defines to mean the same thing;
+        - ``file:/path``, the minimal form with no authority.
+
+        Percent-escapes are decoded, so ``file:///a%20b`` names ``/a b``. A Windows drive
+        letter is taken out of the leading slash: ``file:///C:/dir`` names ``C:/dir``. A
+        URI that names another host, ``file://host/share/path``, becomes the UNC path
+        ``//host/share/path``.
+
+        Parameters:
+            uri: The URI, which must start with ``file:/`` in any case.
+
+        Returns:
+            The path, with forward slashes.
+
+        Raises:
+            ValueError: If the URI does not hold an absolute path.
+        """
+        rest = uri.replace('\\', '/').split(':', 1)[1]
+        if rest.startswith('//'):
+            authority, slash, path = rest[2:].partition('/')
+            path = slash + path
+            if authority.lower() not in ('', 'localhost'):
+                if not path.strip('/'):
+                    raise ValueError(
+                        f'File URI {uri!r} does not name a share on {authority!r}')
+                return f'//{authority}{FileCache._unquote_path(path)}'
+        else:
+            path = rest
+        if not path.startswith('/'):
+            raise ValueError(f'File URI {uri!r} does not name an absolute path')
+        # A drive letter is recognized before percent-escapes are decoded: /C:/dir and
+        # the legacy /C|/dir name a Windows drive, but /C%3A/dir is the POSIX path
+        # /C:/dir, whose colon was encoded because it is part of a name
+        drive = ''
+        if len(path) >= 3 and path[1].isalpha() and path[2] in (':', '|') and (
+                len(path) == 3 or path[3] == '/'):
+            drive = f'{path[1]}:'
+            path = path[3:]
+        path = drive + FileCache._unquote_path(path)
+        while '//' in path:  # Clean up badly appended paths
+            path = path.replace('//', '/')
+        return path
 
     @staticmethod
     def _default_url_to_path(scheme: str,

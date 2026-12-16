@@ -9,6 +9,16 @@ used to simulate a remote using the local filesystem as a file repository (``fak
 The fundamental concept is that of an isolated cache defined by a :class:`FileCache`
 instance.
 
+Local files can be named by a path or by a ``file:`` URI as defined by `RFC 8089
+<https://www.rfc-editor.org/rfc/rfc8089>`_, in any of its spellings: ``file:///data/x``
+(what ``pathlib.Path.as_uri`` produces), ``file://localhost/data/x``, or ``file:/data/x``
+all mean the local path ``/data/x``, and an :class:`FCPath` made from any of them is the
+same as ``FCPath('/data/x')``. Percent-escapes are decoded (``file:///a%20b`` is ``/a b``),
+and :meth:`FCPath.as_uri` encodes them the same way ``pathlib`` does. On Windows,
+``file:///C:/data/x`` is ``C:/data/x``. A URI that names another host,
+``file://host/share/x``, is not a local path; :class:`FileCache` does not support files
+on other hosts and raises ``ValueError`` for it.
+
 
 Creating a FileCache Instance
 *****************************

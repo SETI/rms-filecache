@@ -1342,3 +1342,101 @@ def test_fcpath_repr_str():
     r4 = repr(p4)
     assert 'url_to_url=' in r4
     assert 'url_to_path=' in r4
+
+
+@pytest.mark.parametrize('uri', ('file:///data/x', 'FILE:///data/x', 'File:///data/x',
+                                 'file://localhost/data/x', 'file://LOCALHOST/data/x',
+                                 'file:/data/x', 'file:////data//x'))
+def test_file_uri_is_the_local_path(uri):
+    # RFC 8089: every spelling of a local file URI names the same local path.
+    # FCPath works on path strings, so this holds on every platform.
+    p = FCPath(uri)
+    assert p.as_posix() == '/data/x'
+    assert p == FCPath('/data/x')
+    assert p.is_local()
+    assert p.is_absolute()
+    assert p.name == 'x'
+    assert p.parent == FCPath('/data')
+    assert p.as_uri() == 'file:///data/x'
+
+
+def test_file_uri_resolves_to_the_path_not_under_the_cwd(tmp_path):
+    # This was <cwd>/file:/data/x, a directory nobody named
+    assert FCPath(tmp_path.as_uri()).resolve().as_posix() == tmp_path.resolve().as_posix()
+
+
+def test_file_uri_root_and_joins():
+    assert FCPath('file:///').as_posix() == '/'
+    assert (FCPath('file:///data') / 'x').as_posix() == '/data/x'
+    assert FCPath('file:///data', 'x', 'y').as_posix() == '/data/x/y'
+    assert FCPath('/somewhere', 'file:///data/x').as_posix() == '/data/x'
+
+
+def test_file_uri_percent_escapes_round_trip_with_pathlib(tmp_path):
+    # pathlib.Path.as_uri() percent-encodes, so a URI it wrote must decode to its path,
+    # and FCPath.as_uri() must write the same URI
+    path = tmp_path / 'a b' / 'c%d#e'
+    assert FCPath(path.as_uri()).as_posix() == path.as_posix()
+    assert FCPath(str(path)).as_uri() == path.as_uri()
+    assert FCPath.from_uri(FCPath('/tmp/a b').as_uri()) == FCPath('/tmp/a b')
+
+
+def test_file_uri_windows_forms():
+    assert FCPath('file:///C:/dir/x').as_posix() == 'C:/dir/x'
+    assert FCPath('file:///c|/dir/x').as_posix() == 'C:/dir/x'
+    assert FCPath('file:///C:/a b').as_uri() == 'file:///C:/a%20b'
+    assert FCPath('//host/share/a b').as_uri() == 'file://host/share/a%20b'
+
+
+def test_file_uri_encoded_colon_is_not_a_drive():
+    # A POSIX path whose first name has a colon round-trips; only an unencoded
+    # colon after a single letter is a Windows drive
+    uri = FCPath('/C:/dir').as_uri()
+    assert uri == 'file:///C%3A/dir'
+    assert FCPath(uri).as_posix() == '/C:/dir'
+
+
+def test_file_uri_naming_another_host_is_kept_as_a_uri():
+    # A file on another machine is not a local path, so the URI is not converted
+    p = FCPath('file://host/share/x')
+    assert p.as_posix() == 'file://host/share/x'
+    assert not p.is_local()
+    assert FCPath('/base', 'file://host/share').as_posix() == 'file://host/share'
+    with FileCache(None) as fc:
+        with pytest.raises(ValueError, match='another host'):
+            fc.get_local_path(p, create_parents=False)
+
+
+@pytest.mark.parametrize('uri', ('FILE://host/share/x', 'File://HOST/share/x'))
+def test_file_uri_naming_another_host_in_any_case(uri):
+    # Uppercase schemes keep their authority too, so FileCache still refuses them
+    p = FCPath(uri)
+    assert p.as_posix() == 'file:' + uri[5:]
+    assert not p.is_local()
+    with FileCache(None) as fc:
+        with pytest.raises(ValueError, match='another host'):
+            fc.get_local_path(p, create_parents=False)
+
+
+@pytest.mark.skipif(platform.system() == 'Windows',
+                    reason='Windows file names are Unicode, not bytes')
+def test_file_uri_with_a_name_that_is_not_utf8():
+    # A POSIX name is bytes; one that isn't valid UTF-8 round-trips as pathlib writes it
+    name = os.fsdecode(b'/tmp/a\xff')
+    uri = FCPath(name).as_uri()
+    assert uri == Path(name).as_uri()
+    assert uri == 'file:///tmp/a%FF'
+    assert FCPath(uri).as_posix() == name
+    assert FileCache._split_url(uri) == ('file', '', name)
+
+
+@pytest.mark.parametrize('uri', ('file://', 'file:'))
+def test_file_uri_without_a_path_is_not_a_local_path(uri):
+    with pytest.raises(ValueError):
+        FileCache._split_url(uri)
+
+
+def test_file_uri_only_for_strings_that_start_with_file_slash():
+    # A relative local path whose first component happens to start "file:" is a path
+    assert FCPath('file:name/x').as_posix() == 'file:name/x'
+    assert not FCPath('file:name/x').is_absolute()
